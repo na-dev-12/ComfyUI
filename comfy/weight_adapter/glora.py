@@ -170,15 +170,21 @@ class GLoRAAdapter(WeightAdapterBase):
         b1 = b1.to(dtype=dtype)
         b2 = b2.to(dtype=dtype)
 
+        # Use module info from bypass injection, not input tensor shape
+        is_conv = getattr(self, "is_conv", False)
+        conv_dim = getattr(self, "conv_dim", 0)
+        kw_dict = getattr(self, "kw_dict", {})
+
         # Determine rank and scale
         # Check for old vs new glora format
+        in_dim = x.shape[-conv_dim - 1] if is_conv else x.shape[-1]
         old_glora = False
         if b2.shape[1] == b1.shape[0] == a1.shape[0] == a2.shape[1]:
             rank = a1.shape[0]
             old_glora = True
 
         if b2.shape[0] == b1.shape[1] == a1.shape[1] == a2.shape[0]:
-            if old_glora and a2.shape[0] == x.shape[-1] and x.shape[-1] == x.shape[-1]:
+            if old_glora and a2.shape[0] == in_dim:
                 pass
             else:
                 old_glora = False
@@ -193,53 +199,55 @@ class GLoRAAdapter(WeightAdapterBase):
         multiplier = getattr(self, "multiplier", 1.0)
         scale = scale * multiplier
 
-        # Use module info from bypass injection, not input tensor shape
-        is_conv = getattr(self, "is_conv", False)
-        conv_dim = getattr(self, "conv_dim", 0)
-        kw_dict = getattr(self, "kw_dict", {})
+        if old_glora:
+            a_down, a_up = a1, a2
+            b_down, b_up = b1, b2
+        else:
+            a_down, a_up = a2, a1
+            b_down, b_up = b2, b1
 
         if is_conv:
             # Conv case - conv_dim is 1/2/3 for conv1d/2d/3d
             conv_fn = (F.conv1d, F.conv2d, F.conv3d)[conv_dim - 1]
 
-            # Get module's stride/padding for spatial dimension handling
+            # Get module's stride/padding/dilation for spatial dimension handling
             module_stride = kw_dict.get("stride", (1,) * conv_dim)
             module_padding = kw_dict.get("padding", (0,) * conv_dim)
+            module_dilation = kw_dict.get("dilation", (1,) * conv_dim)
             kernel_size = getattr(self, "kernel_size", (1,) * conv_dim)
             in_channels = getattr(self, "in_channels", None)
 
             # Ensure weights are in conv shape
-            # a1, a2, b1 are always 1x1 kernels
-            if a1.ndim == 2:
-                a1 = a1.view(*a1.shape, *([1] * conv_dim))
-            if a2.ndim == 2:
-                a2 = a2.view(*a2.shape, *([1] * conv_dim))
-            if b1.ndim == 2:
-                b1 = b1.view(*b1.shape, *([1] * conv_dim))
-            # b2 has actual kernel_size (like LoRA down)
-            if b2.ndim == 2:
+            # a_down, a_up, b_up are 1x1 kernels; b_down has kernel_size
+            if a_down.ndim == 2:
+                a_down = a_down.view(*a_down.shape, *([1] * conv_dim))
+            if a_up.ndim == 2:
+                a_up = a_up.view(*a_up.shape, *([1] * conv_dim))
+            if b_up.ndim == 2:
+                b_up = b_up.view(*b_up.shape, *([1] * conv_dim))
+            if b_down.ndim == 2:
                 if in_channels is not None:
-                    b2 = b2.view(b2.shape[0], in_channels, *kernel_size)
+                    b_down = b_down.view(b_down.shape[0], in_channels, *kernel_size)
                 else:
-                    b2 = b2.view(*b2.shape, *([1] * conv_dim))
+                    b_down = b_down.view(*b_down.shape, *([1] * conv_dim))
 
-            # A path: a2(x) -> a1(...) - 1x1 convs, no stride/padding needed, a_out is added to x
-            a2_out = conv_fn(x, a2)
-            a_out = conv_fn(a2_out, a1) * scale
-
-            # B path: b2(x) with kernel/stride/padding -> b1(...) 1x1
-            b2_out = conv_fn(x, b2, stride=module_stride, padding=module_padding)
-            b_out = conv_fn(b2_out, b1) * scale
+            a_out = conv_fn(conv_fn(x, a_down), a_up) * scale
+            b_out = (
+                conv_fn(
+                    conv_fn(
+                        x,
+                        b_down,
+                        stride=module_stride,
+                        padding=module_padding,
+                        dilation=module_dilation,
+                    ),
+                    b_up,
+                )
+                * scale
+            )
         else:
-            # Linear case
-            if old_glora:
-                # Old format: a1 @ a2 @ x, b2 @ b1
-                a_out = F.linear(F.linear(x, a2), a1) * scale
-                b_out = F.linear(F.linear(x, b1), b2) * scale
-            else:
-                # New format: x @ a1 @ a2, b1 @ b2
-                a_out = F.linear(F.linear(x, a1), a2) * scale
-                b_out = F.linear(F.linear(x, b2), b1) * scale
+            a_out = F.linear(F.linear(x, a_down), a_up) * scale
+            b_out = F.linear(F.linear(x, b_down), b_up) * scale
 
         return a_out, b_out
 
