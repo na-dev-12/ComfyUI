@@ -235,7 +235,7 @@ class LoHaAdapter(WeightAdapterBase):
             t1 = v[5]
             t2 = v[6]
             m1 = torch.einsum(
-                "i j k l, j r, i p -> p r k l",
+                "i j ..., j r, i p -> p r ...",
                 comfy.model_management.cast_to_device(
                     t1, weight.device, intermediate_dtype
                 ),
@@ -248,7 +248,7 @@ class LoHaAdapter(WeightAdapterBase):
             )
 
             m2 = torch.einsum(
-                "i j k l, j r, i p -> p r k l",
+                "i j ..., j r, i p -> p r ...",
                 comfy.model_management.cast_to_device(
                     t2, weight.device, intermediate_dtype
                 ),
@@ -347,8 +347,8 @@ class LoHaAdapter(WeightAdapterBase):
         if t1 is not None and t2 is not None:
             t1 = t1.to(dtype=x.dtype)
             t2 = t2.to(dtype=x.dtype)
-            m1 = torch.einsum("i j k l, j r, i p -> p r k l", t1, w1b, w1a)
-            m2 = torch.einsum("i j k l, j r, i p -> p r k l", t2, w2b, w2a)
+            m1 = torch.einsum("i j ..., j r, i p -> p r ...", t1, w1b, w1a)
+            m2 = torch.einsum("i j ..., j r, i p -> p r ...", t2, w2b, w2a)
             diff_weight = (m1 * m2) * scale
         else:
             m1 = w1a @ w1b
