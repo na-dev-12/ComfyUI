@@ -453,10 +453,13 @@ def _sample_voxel_attrs_per_texel(position_map, mask, voxel_coords, voxel_colors
 
 
 def _msb_int64(x):
-    """floor(log2(x)) elementwise for int64 x >= 1 (bit-search, no float)."""
+    """floor(log2(x)) elementwise for integer x >= 1 (bit-search, no float)."""
     r = torch.zeros_like(x)
-    xx = x.clone()
+    xx = x
+    bits = x.element_size() * 8
     for s in (32, 16, 8, 4, 2, 1):
+        if s >= bits:
+            continue
         sh = xx >> s
         m = sh > 0
         r = torch.where(m, r + s, r)
