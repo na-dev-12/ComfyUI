@@ -17,24 +17,76 @@ class LoraDiff(WeightAdapterTrainBase):
     def __init__(self, weights):
         super().__init__()
         mat1, mat2, alpha, mid, dora_scale, reshape = weights
-        out_dim, rank = mat1.shape[0], mat1.shape[1]
-        rank, in_dim = mat2.shape[0], mat2.shape[1]
+        out_dim, rank_up = mat1.shape[0], mat1.shape[1]
+        rank_down = mat2.shape[0]
+        float_dtypes = (torch.float16, torch.bfloat16, torch.float32, torch.float64)
+        up_dtype = mat1.dtype if mat1.dtype in float_dtypes else torch.float32
+        down_dtype = mat2.dtype if mat2.dtype in float_dtypes else torch.float32
         if mid is not None:
-            convdim = mid.ndim - 2
-            layer = (torch.nn.Conv1d, torch.nn.Conv2d, torch.nn.Conv3d)[convdim]
-        else:
-            layer = torch.nn.Linear
-        self.lora_up = layer(rank, out_dim, bias=False)
-        self.lora_down = layer(in_dim, rank, bias=False)
-        self.lora_up.weight.data.copy_(mat1)
-        self.lora_down.weight.data.copy_(mat2)
-        if mid is not None:
-            self.lora_mid = layer(mid, rank, bias=False)
+            mid_dtype = mid.dtype if mid.dtype in float_dtypes else torch.float32
+            if mid.ndim == 2:
+                self.lora_up = torch.nn.Linear(
+                    rank_up, out_dim, bias=False, device=mat1.device, dtype=up_dtype
+                )
+                self.lora_down = torch.nn.Linear(
+                    mat2.shape[1],
+                    rank_down,
+                    bias=False,
+                    device=mat2.device,
+                    dtype=down_dtype,
+                )
+                self.lora_mid = torch.nn.Linear(
+                    rank_down, rank_up, bias=False, device=mid.device, dtype=mid_dtype
+                )
+            elif mid.ndim in (3, 4, 5):
+                convdim = mid.ndim - 2
+                layer = (torch.nn.Conv1d, torch.nn.Conv2d, torch.nn.Conv3d)[
+                    convdim - 1
+                ]
+                self.lora_up = layer(
+                    rank_up,
+                    out_dim,
+                    kernel_size=1,
+                    bias=False,
+                    device=mat1.device,
+                    dtype=up_dtype,
+                )
+                self.lora_down = layer(
+                    mat2.shape[1],
+                    rank_down,
+                    kernel_size=1,
+                    bias=False,
+                    device=mat2.device,
+                    dtype=down_dtype,
+                )
+                self.lora_mid = layer(
+                    rank_down,
+                    rank_up,
+                    kernel_size=tuple(mid.shape[2:]),
+                    bias=False,
+                    device=mid.device,
+                    dtype=mid_dtype,
+                )
+            else:
+                raise ValueError(f"Unsupported lora_mid dimension: {mid.ndim}")
             self.lora_mid.weight.data.copy_(mid)
         else:
+            in_dim = mat2.shape[1:].numel()
+            self.lora_up = torch.nn.Linear(
+                rank_up, out_dim, bias=False, device=mat1.device, dtype=up_dtype
+            )
+            self.lora_down = torch.nn.Linear(
+                in_dim, rank_down, bias=False, device=mat2.device, dtype=down_dtype
+            )
             self.lora_mid = None
-        self.rank = rank
-        self.alpha = torch.nn.Parameter(torch.tensor(alpha), requires_grad=False)
+        self.lora_up.weight.data.copy_(mat1.reshape(self.lora_up.weight.shape))
+        self.lora_down.weight.data.copy_(mat2.reshape(self.lora_down.weight.shape))
+        self.rank = rank_down
+        alpha_val = float(alpha) if alpha is not None else float(rank_down)
+        self.alpha = torch.nn.Parameter(
+            torch.tensor(alpha_val, device=mat1.device, dtype=up_dtype),
+            requires_grad=False,
+        )
 
     def __call__(self, w):
         org_dtype = w.dtype
@@ -53,7 +105,7 @@ class LoraDiff(WeightAdapterTrainBase):
         Additive bypass component for LoRA training: h(x) = up(down(x)) * scale
 
         Simple implementation using the nn.Module weights directly.
-        No mid/dora/reshape branches (create_train doesn't create them).
+        No dora/reshape branches.
 
         Args:
             x: Input tensor
@@ -77,17 +129,17 @@ class LoraDiff(WeightAdapterTrainBase):
             conv_fn = (F.conv1d, F.conv2d, F.conv3d)[conv_dim - 1]
 
             # Reshape 2D weights to conv format if needed
-            # down: [rank, in_features] -> [rank, in_channels, *kernel_size]
+            # down: [rank, in_features] -> [rank, in_channels, *kernel_size] (or 1x1 when lora_mid holds the spatial kernel)
             # up: [out_features, rank] -> [out_features, rank, 1, 1, ...]
             if down_weight.dim() == 2:
                 kernel_size = getattr(self, "kernel_size", (1,) * conv_dim)
                 in_channels = getattr(self, "in_channels", None)
-                if in_channels is not None:
+                if self.lora_mid is None and in_channels is not None:
                     down_weight = down_weight.view(
                         down_weight.shape[0], in_channels, *kernel_size
                     )
                 else:
-                    # Fallback: assume 1x1 kernel
+                    # 1x1 kernel (Tucker down or unknown in_channels)
                     down_weight = down_weight.view(
                         *down_weight.shape, *([1] * conv_dim)
                     )
@@ -95,15 +147,15 @@ class LoraDiff(WeightAdapterTrainBase):
                 # up always uses 1x1 kernel
                 up_weight = up_weight.view(*up_weight.shape, *([1] * conv_dim))
 
-            # down conv uses stride/padding from module, up is 1x1
-            hidden = conv_fn(x, down_weight, **kw_dict)
-
-            # mid layer if exists (tucker decomposition)
+            # Tucker LoCon applies stride/padding/dilation on mid; non-Tucker applies them on down
             if self.lora_mid is not None:
                 mid_weight = self.lora_mid.weight
                 if mid_weight.dim() == 2:
                     mid_weight = mid_weight.view(*mid_weight.shape, *([1] * conv_dim))
-                hidden = conv_fn(hidden, mid_weight)
+                hidden = conv_fn(x, down_weight)
+                hidden = conv_fn(hidden, mid_weight, **kw_dict)
+            else:
+                hidden = conv_fn(x, down_weight, **kw_dict)
 
             # up conv is always 1x1 (no stride/padding)
             out = conv_fn(hidden, up_weight)
@@ -250,24 +302,19 @@ class LoRAAdapter(WeightAdapterBase):
         else:
             alpha = 1.0
 
-        if v[3] is not None:
-            # locon mid weights, hopefully the math is fine because I didn't properly test it
-            mat3 = comfy.model_management.cast_to_device(
-                v[3], weight.device, intermediate_dtype
-            )
-            final_shape = [mat2.shape[1], mat2.shape[0], mat3.shape[2], mat3.shape[3]]
-            mat2 = (
-                torch.mm(
-                    mat2.transpose(0, 1).flatten(start_dim=1),
-                    mat3.transpose(0, 1).flatten(start_dim=1),
-                )
-                .reshape(final_shape)
-                .transpose(0, 1)
-            )
         try:
-            lora_diff = torch.mm(
-                mat1.flatten(start_dim=1), mat2.flatten(start_dim=1)
-            ).reshape(weight.shape)
+            if v[3] is not None:
+                mat3 = comfy.model_management.cast_to_device(
+                    v[3], weight.device, intermediate_dtype
+                )
+                lora_diff = tucker_weight_from_conv(mat1, mat2, mat3).reshape(
+                    weight.shape
+                )
+                del mat3
+            else:
+                lora_diff = torch.mm(
+                    mat1.flatten(start_dim=1), mat2.flatten(start_dim=1)
+                ).reshape(weight.shape)
             del mat1, mat2
             if dora_scale is not None:
                 weight = weight_decompose(
@@ -337,11 +384,11 @@ class LoRAAdapter(WeightAdapterBase):
             # down: [rank, in_channels * prod(kernel_size)] -> [rank, in_channels, *kernel_size]
             # up: [out_channels, rank] -> [out_channels, rank, 1, 1, ...] (1x1 kernel)
             if down.dim() == 2:
-                # down.shape[1] = in_channels * prod(kernel_size)
-                if in_channels is not None:
+                # down.shape[1] = in_channels * prod(kernel_size) for non-Tucker, or in_channels for Tucker
+                if mid is None and in_channels is not None:
                     down = down.view(down.shape[0], in_channels, *kernel_size)
                 else:
-                    # Fallback: assume 1x1 kernel if in_channels unknown
+                    # 1x1 kernel (Tucker down or unknown in_channels)
                     down = down.view(*down.shape, *([1] * conv_dim))
             if up.dim() == 2:
                 # up always uses 1x1 kernel
